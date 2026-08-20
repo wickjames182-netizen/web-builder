@@ -1,0 +1,301 @@
+package com.example.github
+
+import android.content.Context
+import android.content.SharedPreferences
+import android.util.Base64
+import com.example.generator.HtmlWebsiteGenerator
+import com.example.model.WebsiteProject
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+import java.util.concurrent.TimeUnit
+
+data class GitHubConfig(
+    val token: String = "",
+    val username: String = "",
+    val defaultRepo: String = ""
+)
+
+sealed class GitHubPublishState {
+    object Idle : GitHubPublishState()
+    data class Progress(val step: String, val stepNumber: Int, val totalSteps: Int) : GitHubPublishState()
+    data class Success(val repoUrl: String, val pagesUrl: String, val repoName: String) : GitHubPublishState()
+    data class Error(val message: String, val isTokenError: Boolean = false) : GitHubPublishState()
+}
+
+object GitHubPublisher {
+
+    private const val PREFS_NAME = "sitecraft_github_prefs"
+    private const val KEY_TOKEN = "github_token"
+    private const val KEY_USERNAME = "github_username"
+    private const val KEY_LAST_REPO = "github_last_repo"
+
+    private val httpClient = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .build()
+
+    fun getSavedConfig(context: Context): GitHubConfig {
+        val prefs: SharedPreferences = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return GitHubConfig(
+            token = prefs.getString(KEY_TOKEN, "") ?: "",
+            username = prefs.getString(KEY_USERNAME, "") ?: "",
+            defaultRepo = prefs.getString(KEY_LAST_REPO, "") ?: ""
+        )
+    }
+
+    fun saveConfig(context: Context, config: GitHubConfig) {
+        val prefs: SharedPreferences = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit()
+            .putString(KEY_TOKEN, config.token.trim())
+            .putString(KEY_USERNAME, config.username.trim())
+            .putString(KEY_LAST_REPO, config.defaultRepo.trim())
+            .apply()
+    }
+
+    suspend fun verifyTokenAndGetUsername(token: String): Result<String> = withContext(Dispatchers.IO) {
+        if (token.isBlank()) {
+            return@withContext Result.failure(Exception("GitHub Personal Access Token is required."))
+        }
+        try {
+            val request = Request.Builder()
+                .url("https://api.github.com/user")
+                .header("Authorization", "Bearer ${token.trim()}")
+                .header("Accept", "application/vnd.github.v3+json")
+                .header("User-Agent", "SiteCraft-AI-Android")
+                .get()
+                .build()
+
+            val response = httpClient.newCall(request).execute()
+            val body = response.body?.string() ?: ""
+
+            if (response.isSuccessful) {
+                val json = JSONObject(body)
+                val login = json.optString("login", "")
+                if (login.isNotBlank()) {
+                    Result.success(login)
+                } else {
+                    Result.failure(Exception("Could not detect GitHub username."))
+                }
+            } else {
+                val errMsg = if (response.code == 401) {
+                    "Invalid GitHub Token. Please check token permissions (needs 'repo' and 'pages')."
+                } else {
+                    "GitHub API Error (${response.code}): $body"
+                }
+                Result.failure(Exception(errMsg))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception("Network error contacting GitHub: ${e.localizedMessage}"))
+        }
+    }
+
+    /**
+     * Publishes website to GitHub Repository & Enables GitHub Pages
+     */
+    suspend fun publishToGitHubPages(
+        project: WebsiteProject,
+        token: String,
+        targetUsername: String,
+        targetRepoName: String,
+        onProgress: (step: String, stepNumber: Int, totalSteps: Int) -> Unit
+    ): Result<Pair<String, String>> = withContext(Dispatchers.IO) {
+        try {
+            val cleanToken = token.trim()
+            val cleanUsername = targetUsername.trim().ifBlank {
+                verifyTokenAndGetUsername(cleanToken).getOrNull() ?: "my-account"
+            }
+            
+            // Format clean repo name
+            val safeRepoName = targetRepoName.trim()
+                .lowercase()
+                .replace(Regex("[^a-z0-9_-]"), "-")
+                .trim('-')
+                .ifBlank {
+                    val sanitizedProjectName = project.name.lowercase().replace(Regex("[^a-z0-9]"), "-").trim('-')
+                    "store-${sanitizedProjectName.ifBlank { "online-shop" }}"
+                }
+
+            onProgress("1/4: Checking GitHub repository '$safeRepoName'...", 1, 4)
+
+            // Step 1: Check if repo exists or create it
+            var repoExists = false
+            val checkRepoReq = Request.Builder()
+                .url("https://api.github.com/repos/$cleanUsername/$safeRepoName")
+                .header("Authorization", "Bearer $cleanToken")
+                .header("Accept", "application/vnd.github.v3+json")
+                .header("User-Agent", "SiteCraft-AI-Android")
+                .get()
+                .build()
+
+            val checkResp = httpClient.newCall(checkRepoReq).execute()
+            if (checkResp.isSuccessful) {
+                repoExists = true
+            }
+
+            if (!repoExists) {
+                onProgress("1/4: Creating new public repository '$safeRepoName' on GitHub...", 1, 4)
+                val createRepoPayload = JSONObject().apply {
+                    put("name", safeRepoName)
+                    put("description", "${project.name} - Official website & store")
+                    put("private", false)
+                    put("auto_init", true)
+                    put("homepage", "https://$cleanUsername.github.io/$safeRepoName/")
+                }
+
+                val createReq = Request.Builder()
+                    .url("https://api.github.com/user/repos")
+                    .header("Authorization", "Bearer $cleanToken")
+                    .header("Accept", "application/vnd.github.v3+json")
+                    .header("User-Agent", "SiteCraft-AI-Android")
+                    .post(createRepoPayload.toString().toRequestBody("application/json".toMediaType()))
+                    .build()
+
+                val createResp = httpClient.newCall(createReq).execute()
+                if (!createResp.isSuccessful && createResp.code != 422) {
+                    val errBody = createResp.body?.string() ?: ""
+                    return@withContext Result.failure(Exception("Failed to create GitHub repo: $errBody"))
+                }
+            }
+
+            // Step 2: Generate HTML bundle with SEO & Google Structured Data
+            onProgress("2/4: Generating standalone responsive HTML code bundle...", 2, 4)
+            val htmlContent = HtmlWebsiteGenerator.generateHtml(project)
+
+            // Step 3: Commit index.html, robots.txt, sitemap.xml, and .nojekyll
+            onProgress("3/4: Committing website code, SEO robots.txt, & sitemap for Google Indexing...", 3, 4)
+
+            // Commit index.html
+            commitFileToRepo(
+                client = httpClient,
+                token = cleanToken,
+                username = cleanUsername,
+                repo = safeRepoName,
+                path = "index.html",
+                content = htmlContent,
+                commitMessage = "Deploy website: ${project.name}"
+            )
+
+            // Commit .nojekyll for fast static hosting
+            commitFileToRepo(
+                client = httpClient,
+                token = cleanToken,
+                username = cleanUsername,
+                repo = safeRepoName,
+                path = ".nojekyll",
+                content = "",
+                commitMessage = "Configure GitHub Pages static rendering"
+            )
+
+            // Commit robots.txt for Googlebot & Search Engines
+            val robotsTxt = "User-agent: *\nAllow: /\nSitemap: https://$cleanUsername.github.io/$safeRepoName/sitemap.xml\n"
+            commitFileToRepo(
+                client = httpClient,
+                token = cleanToken,
+                username = cleanUsername,
+                repo = safeRepoName,
+                path = "robots.txt",
+                content = robotsTxt,
+                commitMessage = "Add robots.txt for Google Search Indexing"
+            )
+
+            // Commit sitemap.xml for Google Search Console
+            val sitemapXml = """<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url>
+    <loc>https://$cleanUsername.github.io/$safeRepoName/</loc>
+    <changefreq>weekly</changefreq>
+    <priority>1.0</priority>
+  </url>
+</urlset>""".trimIndent()
+            commitFileToRepo(
+                client = httpClient,
+                token = cleanToken,
+                username = cleanUsername,
+                repo = safeRepoName,
+                path = "sitemap.xml",
+                content = sitemapXml,
+                commitMessage = "Add sitemap.xml for Googlebot indexing"
+            )
+
+            // Step 4: Enable GitHub Pages
+            onProgress("4/4: Enabling GitHub Pages live domain...", 4, 4)
+            val pagesPayload = JSONObject().apply {
+                put("source", JSONObject().apply {
+                    put("branch", "main")
+                    put("path", "/")
+                })
+            }
+
+            val pagesReq = Request.Builder()
+                .url("https://api.github.com/repos/$cleanUsername/$safeRepoName/pages")
+                .header("Authorization", "Bearer $cleanToken")
+                .header("Accept", "application/vnd.github.v3+json")
+                .header("User-Agent", "SiteCraft-AI-Android")
+                .post(pagesPayload.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+
+            httpClient.newCall(pagesReq).execute()
+
+            val repoUrl = "https://github.com/$cleanUsername/$safeRepoName"
+            val pagesUrl = "https://$cleanUsername.github.io/$safeRepoName/"
+
+            Result.success(Pair(repoUrl, pagesUrl))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private fun commitFileToRepo(
+        client: OkHttpClient,
+        token: String,
+        username: String,
+        repo: String,
+        path: String,
+        content: String,
+        commitMessage: String
+    ) {
+        val base64Content = Base64.encodeToString(content.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        var sha: String? = null
+
+        val checkReq = Request.Builder()
+            .url("https://api.github.com/repos/$username/$repo/contents/$path")
+            .header("Authorization", "Bearer $token")
+            .header("Accept", "application/vnd.github.v3+json")
+            .header("User-Agent", "SiteCraft-AI-Android")
+            .get()
+            .build()
+
+        val checkResp = client.newCall(checkReq).execute()
+        if (checkResp.isSuccessful) {
+            val json = JSONObject(checkResp.body?.string() ?: "{}")
+            sha = json.optString("sha", null)
+        }
+
+        val commitPayload = JSONObject().apply {
+            put("message", commitMessage)
+            put("content", base64Content)
+            if (sha != null) {
+                put("sha", sha)
+            }
+        }
+
+        val putReq = Request.Builder()
+            .url("https://api.github.com/repos/$username/$repo/contents/$path")
+            .header("Authorization", "Bearer $token")
+            .header("Accept", "application/vnd.github.v3+json")
+            .header("User-Agent", "SiteCraft-AI-Android")
+            .put(commitPayload.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+
+        val putResp = client.newCall(putReq).execute()
+        if (!putResp.isSuccessful && putResp.code != 422) {
+            val errBody = putResp.body?.string() ?: ""
+            throw Exception("Failed to commit $path: $errBody")
+        }
+    }
+}
